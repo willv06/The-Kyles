@@ -12,7 +12,8 @@ The project uses JavaScript and the Microsoft Office JavaScript API to collect e
 - Analyzes sender addresses for unusual patterns
 - Checks all extracted links for suspicious URL patterns
 - Identifies recognized and unrecognized domains
-- Uses VirusTotal to check the first link's reputation
+- Uses VirusTotal to check the first web address's reputation
+- Uses local AI to rate phishing risk from 0 to 100 and explain the main signals
 - Displays analysis findings directly inside Outlook
 
 **Note:** PhishGuard is an educational cybersecurity project. Its findings are indicators for review, not definitive proof that an email is safe or malicious.
@@ -30,6 +31,7 @@ Before installing PhishGuard, make sure you have:
 - Git
 - A code editor such as Visual Studio Code
 - A VirusTotal API key
+- Ollama for Windows and a downloaded local model for AI ratings
 - An internet connection
 
 ### Install Node.js
@@ -112,6 +114,19 @@ npm install express cors dotenv
 
 Wait for the installation to finish before continuing.
 
+### Set up local AI with Ollama
+
+1. Install [Ollama for Windows](https://docs.ollama.com/windows) and open the Ollama app.
+2. Open a new PowerShell window and download PhishGuard's default model:
+
+   ```powershell
+   ollama pull qwen2.5:3b
+   ```
+
+3. Run `ollama list` and confirm that `qwen2.5:3b` is listed. Keep Ollama running while using the AI rating. PhishGuard connects to it on port 11434.
+
+The default model works without an AI API key. To use a different local model, download it, set `PHISHGUARD_AI_MODEL` in the project root's `.env` file to the exact name shown by `ollama list`, and restart the PhishGuard backend.
+
 ---
 
 ## 4. Configure VirusTotal
@@ -189,7 +204,7 @@ node server/server.js
 If the server starts successfully, you should see:
 
 ```text
-PhishGuard server running on http://localhost:3001
+PhishGuard server running on http://127.0.0.1:3001
 ```
 
 Keep this terminal open.
@@ -198,7 +213,7 @@ Keep this terminal open.
 
 Open a browser and navigate to:
 
-http://localhost:3001/api/test
+http://127.0.0.1:3001/api/test
 
 You should receive a response similar to:
 
@@ -240,14 +255,15 @@ webpack compiled successfully
 
 Keep this terminal open as well.
 
-### Both servers must be running
+### Services to run
 
 | Server | Command | Port |
 |---|---|---|
 | Outlook add-in | `npm start` | 3000 |
-| VirusTotal backend | `node server/server.js` | 3001 |
+| PhishGuard backend for VirusTotal and AI | `node server/server.js` | 3001 |
+| Local AI service | Open the Ollama app | 11434 |
 
-The local sender and link checks do not require VirusTotal, but the VirusTotal reputation check needs the backend.
+Start the frontend and backend to use the full add-in. Start Ollama as well for the AI rating. The task pane can still run its sender and link pattern checks when VirusTotal or Ollama is unavailable.
 
 ---
 
@@ -287,7 +303,21 @@ Once the add-in is running:
 2. Wait for PhishGuard to load the email information.
 3. Review the sender, links, and attachments.
 4. Click **Analyze Email**.
-5. Review the analysis results.
+5. Review the **Phishing Risk Score** card at the top of **Analysis Results**, then check the sender, links, and VirusTotal details below.
+
+### AI phishing rating
+
+The **Phishing Risk Score** card shows the local AI rating with a color-coded meter and short reasons. It uses these bands:
+
+| Score | Rating |
+|---|---|
+| 0-29 | Low risk |
+| 30-69 | Suspicious |
+| 70-100 | High risk |
+
+Use the score as one signal when deciding how to handle the message. The local model reviews the subject, sender, body text, link labels and destinations, attachment metadata, local findings, and any available VirusTotal result for the first web address. For long messages, it reviews the beginning and end of the body. Attachment review is limited to metadata.
+
+The AI analysis runs on your PC through Ollama. The separate VirusTotal check still sends the first web address to VirusTotal to look up its reputation.
 
 ### Sender Analysis
 
@@ -301,7 +331,9 @@ PhishGuard checks for unusual sender-address patterns, including:
 
 ### All-Link Analysis
 
-PhishGuard checks each extracted link for:
+PhishGuard shows **Web addresses** and **Other links** separately in the email details and analysis results. Web addresses are HTTP or HTTPS destinations. Other links include email addresses (`mailto:`), phone numbers (`tel:`), and destinations without a complete web address. VirusTotal checks only the first web address.
+
+PhishGuard checks each web address for:
 
 - Recognized or unrecognized domains
 - HTTP instead of HTTPS
@@ -311,11 +343,11 @@ PhishGuard checks each extracted link for:
 - Punycode
 - URL username or password information
 
-An unrecognized domain is not automatically malicious. It simply means the domain is not included in PhishGuard's starter list.
+The higher-education starter list includes learning platforms such as Blackboard, Canvas, and Brightspace, campus collaboration tools such as Microsoft 365 and Google, and Federal Student Aid. Recognition matches the listed domains and their subdomains. Recognized web addresses still go through the usual checks.
 
 ### VirusTotal Analysis
 
-PhishGuard sends the first extracted link to its local backend, which requests an existing VirusTotal URL report.
+PhishGuard sends the first HTTP or HTTPS web address to its local backend, which requests an existing VirusTotal URL report.
 
 The results may include:
 
@@ -370,7 +402,7 @@ node server/server.js
 
 Then test:
 
-http://localhost:3001/api/test
+http://127.0.0.1:3001/api/test
 
 If the backend is running but VirusTotal checks fail, inspect the backend terminal for API errors.
 
@@ -383,6 +415,12 @@ Check that:
 - The backend was restarted after editing `.env`.
 - The VirusTotal API rate limit has not been exceeded.
 - The computer has internet access.
+
+### The AI phishing rating is unavailable
+
+- Open Ollama and run `ollama list` in PowerShell. If the default model is missing, run `ollama pull qwen2.5:3b`.
+- If you set `PHISHGUARD_AI_MODEL`, make sure the value matches an installed local model and restart the PhishGuard backend after changing `.env`.
+- If the rating times out, wait for Ollama to finish loading the model and click **Analyze Email** again. You can review the existing checks while the AI rating is unavailable.
 
 ### PhishGuard does not appear in Outlook
 
@@ -447,6 +485,7 @@ Other generated Office add-in files may also be present.
 - Microsoft Office JavaScript API
 - Microsoft Outlook
 - VirusTotal API
+- Ollama
 - Webpack
 
 ---
@@ -459,7 +498,7 @@ The frontend and backend must be started separately.
 
 The known-domain list is intentionally limited and should not be treated as a complete list of trustworthy websites.
 
-The VirusTotal integration currently checks only the first link, while the local URL-pattern analysis checks all extracted links.
+The VirusTotal integration currently checks only the first web address, while the local URL-pattern analysis checks all web addresses.
 
 Future development may include additional phishing indicators, improved domain reputation checks, and more detailed analysis results.
 

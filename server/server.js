@@ -21,6 +21,7 @@
    
    app.use(cors());
    app.use(express.json());
+   app.post("/api/rate-email", require("./ai-rating"));
    
    
    /* ================================
@@ -40,10 +41,10 @@
       Start Server
       ================================ */
    
-   app.listen(PORT, () => {
+   app.listen(PORT, "127.0.0.1", () => {
    
        console.log(
-           `PhishGuard server running on http://localhost:${PORT}`
+           `PhishGuard server running on http://127.0.0.1:${PORT}`
        );
    
    });
@@ -74,6 +75,7 @@ app.post("/api/check-url", async (req, res) => {
             `https://www.virustotal.com/api/v3/urls/${urlId}`,
             {
                 method: "GET",
+                signal: AbortSignal.timeout(8000),
 
                 headers: {
                     "x-apikey": process.env.VIRUSTOTAL_API_KEY

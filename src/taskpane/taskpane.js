@@ -9,8 +9,6 @@
 /* global document, Office, DOMParser, window, fetch, URL */
 
 
-let analysisSequence = 0;
-
 /* ================================
    Start PhishGuard
    ================================ */
@@ -34,7 +32,7 @@ Office.onReady((info) => {
     );
 
     // connect the Analyze Email button
-    document.getElementById("run").onclick = analyzeEmail;
+    document.getElementById("run").onclick = runAnalysis;
   }
 });
 
@@ -57,103 +55,23 @@ function escapeHTML(value) {
 
 
 /* ================================
-   AI Assessment Panel (UI Only)
-   ================================ */
-
-// The AI model and its API are someone else's responsibility.
-// For now, this function shows a clear "not connected" state.
-function buildAIAnalysisHTML(aiResult = null) {
-  if (!aiResult) {
-    return `
-      <p class="ai-description">
-        When AI is connected, this section will review the email's
-        wording and context for possible phishing signs.
-      </p>
-      <details class="ai-details">
-        <summary>What will the AI look for?</summary>
-        <ul>
-          <li>Urgent or threatening language</li>
-          <li>Requests for passwords or personal information</li>
-          <li>Impersonation and unusual instructions</li>
-        </ul>
-      </details>
-      <p class="small-note">No AI assessment has been performed.</p>
-    `;
-  }
-
-  // Expected shape: { verdict: "suspicious" | "not_suspicious" | "uncertain",
-  //                   summary: "Short explanation", reasons: ["Reason 1", "Reason 2"] }
-  const summary = escapeHTML(aiResult.summary || "AI analysis completed.");
-  const reasons = Array.isArray(aiResult.reasons) ? aiResult.reasons : [];
-  const reasonsHTML = reasons.length
-    ? `<ul>${reasons.map((reason) => `<li>${escapeHTML(reason)}</li>`).join("")}</ul>`
-    : "<p>No specific indicators were provided.</p>";
-
-  return `
-    <p class="ai-description">${summary}</p>
-    <details class="ai-details">
-      <summary>View AI indicators</summary>
-      ${reasonsHTML}
-    </details>
-    <p class="small-note">
-      AI results may be incorrect. Review the evidence before taking action.
-    </p>
-  `;
-}
-
-function renderAIAnalysis(result = null) {
-  const slot = document.getElementById("phishguard-ai-slot");
-  const badge = document.getElementById("ai-status");
-  if (!slot || !badge) return;
-
-  let label = "Not connected";
-  let className = "status-badge";
-  if (result) {
-    const verdict = String(result.verdict || "uncertain").toLowerCase();
-    if (verdict === "suspicious") {
-      label = "Potential phishing";
-      className += " status-badge--alert";
-    } else if (verdict === "not_suspicious") {
-      label = "No strong warning signs";
-      className += " status-badge--clear";
-    } else {
-      label = "Needs review";
-    }
-  }
-
-  badge.className = className;
-  badge.textContent = label;
-  slot.innerHTML = buildAIAnalysisHTML(result);
-}
-
-// Future integration: call this with the AI response, and the email
-// object originally sent for analysis. That prevents stale results
-// from appearing when someone selects a different message.
-export function updateAIAnalysis(result, analyzedEmail) {
-  if (!analyzedEmail || window.phishGuardEmail !== analyzedEmail) return;
-  window.phishGuardAIResult = result;
-  renderAIAnalysis(result);
-}
-
-/* ================================
    Load Email
    ================================ */
 
 export async function loadEmail() {
 
-  // Cancel stale UI updates whenever the user switches messages.
-  analysisSequence++;
+  // clear the previous email's information
   window.phishGuardEmail = null;
-  window.phishGuardAIResult = null;
-  renderAIAnalysis(null);
-
   const runButton = document.getElementById("run");
   runButton.disabled = true;
   runButton.textContent = "Analyze email";
+  const aiRating = document.getElementById("ai-rating");
+  aiRating.hidden = true;
+  aiRating.textContent = "";
 
-  // Reset the previous email's analysis results.
-  document.getElementById("analysis-results").innerHTML =
-    '<p class="empty-state">This email has not been analyzed yet.</p>';
+  // reset the analysis results
+  document.getElementById("analysis-results").textContent =
+    "This email has not been analyzed yet.";
 
   // grab the selected email from Outlook
   const item = Office.context.mailbox.item;
@@ -220,6 +138,7 @@ export async function loadEmail() {
          ================================ */
 
       const links = [];
+      const linkLabels = [];
 
       // find all <a> tags in the email
       emailDocument.querySelectorAll("a").forEach((link) => {
@@ -229,6 +148,7 @@ export async function loadEmail() {
 
         if (href) {
           links.push(href);
+          linkLabels.push(link.textContent.trim() || link.querySelector("img")?.alt || "");
         }
 
       });
@@ -245,26 +165,10 @@ export async function loadEmail() {
          Build Link List
          ================================ */
 
-      let linkDetails = "";
-
-      if (links.length === 0) {
-
-        linkDetails = "<p>No links found.</p>";
-
-      } else {
-
-        links.forEach((link) => {
-
-          linkDetails += `
-            <div class="detail-item">
-              ${escapeHTML(link)}
-            </div>
-          `;
-
-        });
-
-      }
-
+      const linkResults = analyzeAllLinks(links);
+      const linkDetails = buildLinkGroups(linkResults, (link) =>
+        `<div class="detail-item">${escapeHTML(link.url)}</div>`
+      ) || "<p>No links found.</p>";
 
       /* ================================
          Build Attachment List
@@ -379,20 +283,22 @@ export async function loadEmail() {
          ================================ */
 
       // save everything for the Analyze Email button
+      emailDocument.querySelectorAll("script, style, template, noscript").forEach((node) => node.remove());
+      emailDocument.querySelectorAll("br, p, div, li, tr, h1, h2, h3, blockquote")
+        .forEach((node) => node.after(emailDocument.createTextNode("\n")));
+      const emailBodyText = emailDocument.body.textContent.trim();
       window.phishGuardEmail = {
 
         subject: subject,
         senderName: senderName,
         senderEmail: senderEmail,
-        body: emailBodyHTML,
-        links: links,
+        body: emailBodyText,
+        linkLabels,
+        linkResults,
         attachments: attachments
 
       };
-
-      // Only enable Analyze once the email body has loaded.
       runButton.disabled = false;
-
     }
   );
 
@@ -504,36 +410,33 @@ function analyzeSender(senderEmail) {
    Known Domains
    ================================ */
 
-// starter list of recognizable domains
-// these are NOT guaranteed safe websites
+// Recognizes domains commonly used in higher education.
 const knownDomains = [
+  // Learning platforms
+  "blackboard.com",
+  "instructure.com",
+  "brightspace.com",
+  "d2l.com",
+  "moodle.org",
 
-  "google.com",
-  "gmail.com",
-  "youtube.com",
+  // Email, documents, meetings, and campus sign-in
   "microsoft.com",
+  "microsoftonline.com",
   "outlook.com",
   "office.com",
   "office365.com",
+  "sharepoint.com",
   "live.com",
-  "apple.com",
-  "icloud.com",
-  "amazon.com",
-  "github.com",
-  "stackoverflow.com",
-  "wikipedia.org",
-  "reddit.com",
-  "linkedin.com",
-  "facebook.com",
-  "instagram.com",
-  "paypal.com",
-  "dropbox.com",
-  "adobe.com",
+  "google.com",
+  "gmail.com",
   "zoom.us",
-  "discord.com",
-  "steampowered.com",
-  "steamcommunity.com"
+  "duosecurity.com",
 
+  // Student aid and academic resources
+  "studentaid.gov",
+  "fafsa.gov",
+  "ed.gov",
+  "jstor.org"
 ];
 
 
@@ -573,13 +476,13 @@ function analyzeLink(link) {
 
   } catch (error) {
 
+    const hasScheme = /^[a-z][a-z\d+.-]*:/i.test(link.trim());
     return {
       url: link,
+      isWebAddress: false,
       domain: "Unknown",
-      status: "Needs Review",
-      findings: [
-        "This URL could not be read."
-      ]
+      status: hasScheme ? "Needs Review" : "Not Checked",
+      findings: hasScheme ? ["This URL could not be read."] : ["No absolute web address."]
     };
 
   }
@@ -596,6 +499,7 @@ function analyzeLink(link) {
 
     return {
       url: link,
+      isWebAddress: false,
       domain: domain || "Not a web address",
       status: "Not Checked",
       findings: [
@@ -700,6 +604,7 @@ function analyzeLink(link) {
 
   return {
     url: link,
+    isWebAddress: true,
     domain: domain,
     status: status,
     findings: findings
@@ -724,316 +629,90 @@ function analyzeAllLinks(links) {
    Build Link Analysis HTML
    ================================ */
 
+function buildLinkGroups(linkResults, renderLink) {
+  const webAddresses = [];
+  const otherLinks = [];
+
+  linkResults.forEach((result, index) => {
+    const group = result.isWebAddress ? webAddresses : otherLinks;
+    group.push(renderLink(result, index));
+  });
+
+  return [
+    { title: "Web addresses", entries: webAddresses },
+    { title: "Other links", entries: otherLinks }
+  ].filter(({ entries }) => entries.length > 0).map(({ title, entries }) => `
+    <section>
+      <h3 class="link-group-heading">${title} (${entries.length})</h3>
+      ${entries.join("")}
+    </section>
+  `).join("");
+}
+
 function buildLinkAnalysisHTML(linkResults) {
   if (linkResults.length === 0) {
-    return "<p>No links were found in this email.</p>";
+    return "<b>All-Link Analysis</b><p>No links were found in this email.</p>";
   }
 
-  return linkResults.map((result, index) => {
+  const groupHTML = buildLinkGroups(linkResults, (result, index) => {
+    if (result.status === "Not Checked") {
+      return `
+        <div class="detail-item">
+          <b>Link ${index + 1}</b>
+          <div>${escapeHTML(result.url)}</div>
+        </div>
+      `;
+    }
+
     const findingsHTML = result.findings.length === 0
       ? "No basic URL warnings detected."
-      : result.findings.map((finding) =>
-          `<div>${escapeHTML(finding)}</div>`
-        ).join("");
+      : result.findings.map((finding) => `<div>&bull; ${escapeHTML(finding)}</div>`).join("");
 
     return `
       <div class="detail-item">
-        <strong>Link ${index + 1}: ${escapeHTML(result.status)}</strong>
-        <div><b>Domain:</b> ${escapeHTML(result.domain)}</div>
+        <b>Link ${index + 1}: ${escapeHTML(result.status)}</b>
+        ${result.isWebAddress ? `<div><b>Domain:</b> ${escapeHTML(result.domain)}</div>` : ""}
         <div><b>URL:</b> ${escapeHTML(result.url)}</div>
-        <div>${findingsHTML}</div>
+        <div style="margin-top: 6px;">${findingsHTML}</div>
       </div>
     `;
-  }).join("");
-}
-
-
-/* ================================
-   Calculate Phishing Risk Score
-   ================================ */
-
-function calculateRiskScore(senderAnalysis, linkResults, vtData) {
-
-  const reasons = [];
-
-  let senderPoints = 0;
-  let linkPoints = 0;
-  let vtPoints = 0;
-
-
-  // saves each warning and how many points it adds
-  function addReason(section, message, points) {
-
-    reasons.push({
-      section: section,
-      message: message,
-      points: points
-    });
-
-  }
-
-
-  /* ================================
-     Sender Risk Points
-     ================================ */
-
-  const senderWeights = [
-
-    ["Sender uses an IP address", 15],
-    ["Sender domain contains Punycode", 15],
-    ["Sender domain is unusually long", 5],
-    ["Sender address contains several subdomains", 5],
-    ["Sender username is unusually long", 5],
-    ["Sender address could not be parsed", 10]
-
-  ];
-
-  senderAnalysis.findings.forEach((finding) => {
-
-    const match = senderWeights.find((entry) =>
-      finding.includes(entry[0])
-    );
-
-    if (match) {
-
-      senderPoints += match[1];
-
-      addReason(
-        "Sender",
-        finding,
-        match[1]
-      );
-
-    }
-
   });
 
-
-  /* ================================
-     Link Risk Points
-     ================================ */
-
-  // analyze every link but only count the worst one
-  // otherwise emails with many links could score too high
-  let worstLink = null;
-
-  linkResults.forEach((link, index) => {
-
-    let points = 0;
-
-    const linkReasons = [];
-
-    function flag(message, weight) {
-
-      points += weight;
-
-      linkReasons.push({
-        message: message,
-        points: weight
-      });
-
-    }
-
-    link.findings.forEach((finding) => {
-
-      if (finding.includes("IP address")) {
-
-        flag(finding, 15);
-
-      } else if (finding.includes("Punycode")) {
-
-        flag(finding, 15);
-
-      } else if (finding.includes("HTTP instead")) {
-
-        flag(finding, 10);
-
-      } else if (finding.includes("username or password")) {
-
-        flag(finding, 15);
-
-      } else if (finding.includes("several subdomains")) {
-
-        flag(finding, 5);
-
-      } else if (finding.includes("unusually long")) {
-
-        flag(finding, 5);
-
-      } else if (finding.includes("Unrecognized domain")) {
-
-        flag(finding, 3);
-
-      } else if (finding.includes("could not be read")) {
-
-        flag(finding, 10);
-
-      }
-
-    });
-
-    if (!worstLink || points > worstLink.points) {
-
-      worstLink = {
-        index: index,
-        points: points,
-        reasons: linkReasons
-      };
-
-    }
-
-  });
-
-  if (worstLink) {
-
-    linkPoints = worstLink.points;
-
-    worstLink.reasons.forEach((reason) => {
-
-      addReason(
-        "Link " + (worstLink.index + 1),
-        reason.message,
-        reason.points
-      );
-
-    });
-
-  }
-
-
-  /* ================================
-     VirusTotal Risk Points
-     ================================ */
-
-  // only use VirusTotal if a report was found
-  if (vtData && vtData.found === true) {
-
-    const malicious = Math.max(
-      0,
-      Number(vtData.malicious) || 0
-    );
-
-    const suspicious = Math.max(
-      0,
-      Number(vtData.suspicious) || 0
-    );
-
-    // limit points so one category can't grow forever
-    const maliciousPoints = Math.min(malicious * 25, 75);
-    const suspiciousPoints = Math.min(suspicious * 10, 30);
-
-    vtPoints = maliciousPoints + suspiciousPoints;
-
-    if (maliciousPoints > 0) {
-
-      addReason(
-        "VirusTotal",
-        malicious + " engines marked the first link malicious.",
-        maliciousPoints
-      );
-
-    }
-
-    if (suspiciousPoints > 0) {
-
-      addReason(
-        "VirusTotal",
-        suspicious + " engines marked the first link suspicious.",
-        suspiciousPoints
-      );
-
-    }
-
-  }
-
-
-  /* ================================
-     Final Risk Score
-     ================================ */
-
-  // add everything together and cap the score at 100
-  const score = Math.min(
-    100,
-    senderPoints + linkPoints + vtPoints
-  );
-
-  let level = "Low Risk";
-
-  if (score >= 75) {
-
-    level = "Critical Risk";
-
-  } else if (score >= 50) {
-
-    level = "High Risk";
-
-  } else if (score >= 25) {
-
-    level = "Elevated Risk";
-
-  }
-
-  return {
-    score: score,
-    level: level,
-    reasons: reasons
-  };
-
+  return `<b>All-Link Analysis</b>${groupHTML}`;
 }
 
-
-/* ================================
-   Build Risk Score Card
-   ================================ */
-
-function buildRiskScoreHTML(risk, vtStatus) {
+function buildRiskScoreHTML(rating, bodyTruncated) {
+  const { score, reasons } = rating;
   let riskClass = "";
-  if (risk.score >= 75) {
-    riskClass = "risk-card--critical";
-  } else if (risk.score >= 50) {
+  let level = "Low risk";
+
+  if (score >= 70) {
     riskClass = "risk-card--high";
-  } else if (risk.score >= 25) {
-    riskClass = "risk-card--elevated";
+    level = "High risk";
+  } else if (score >= 30) {
+    riskClass = "risk-card--suspicious";
+    level = "Suspicious";
   }
 
-  const reasonsHTML = risk.reasons.length
-    ? risk.reasons.map((reason) => `
-        <div class="detail-item">
-          <b>${escapeHTML(reason.section)}:</b>
-          ${escapeHTML(reason.message)}
-          <b>+${reason.points}</b>
-        </div>
-      `).join("")
-    : "<p>No weighted indicators detected.</p>";
-
-  let note;
-  if (vtStatus === "checked") {
-    note = "Includes VirusTotal detections for the first link only.";
-  } else if (vtStatus === "pending") {
-    note = "Provisional score: waiting for VirusTotal.";
-  } else if (vtStatus === "unavailable") {
-    note = "Provisional score: VirusTotal report unavailable.";
-  } else {
-    note = "Local checks only; no links to check with VirusTotal.";
-  }
+  const reasonsHTML = reasons.map((reason) =>
+    `<div class="detail-item">${escapeHTML(reason)}</div>`
+  ).join("");
 
   return `
-    <section class="risk-card ${riskClass}" aria-label="Rule-based phishing risk score">
+    <section class="risk-card ${riskClass}" aria-label="AI phishing risk score">
       <div class="risk-label">Phishing risk score</div>
-      <div class="risk-value">${risk.score}<span class="risk-max"> / 100</span></div>
-      <div class="risk-level">${risk.level}</div>
-      <div class="risk-track" role="progressbar" aria-label="Risk score"
-           aria-valuemin="0" aria-valuemax="100" aria-valuenow="${risk.score}">
-        <span class="risk-fill" style="width: ${risk.score}%;"></span>
+      <div class="risk-value">${score}<span class="risk-max"> / 100</span></div>
+      <div class="risk-level">${level}</div>
+      <div class="risk-track" role="progressbar" aria-label="Phishing risk score"
+           aria-valuemin="0" aria-valuemax="100" aria-valuenow="${score}">
+        <span class="risk-fill" style="width: ${score}%;"></span>
       </div>
-      <details class="risk-explanation">
+      <details class="risk-explanation" open>
         <summary>Why this score?</summary>
         <div class="risk-reasons">${reasonsHTML}</div>
       </details>
-      <p class="small-note">
-        ${note} This is a rule-based score, not a phishing probability.
-        A low score does not guarantee safety.
-      </p>
+      <p class="small-note">Estimated by local AI. Use this score alongside the checks below.</p>
+      ${bodyTruncated ? '<p class="small-note">The AI reviewed the beginning and end of this long email body.</p>' : ""}
     </section>
   `;
 }
@@ -1043,34 +722,81 @@ function buildRiskScoreHTML(risk, vtStatus) {
    Analyze Email
    ================================ */
 
-async function analyzeEmail() {
-
-  const results =
-    document.getElementById("analysis-results");
-
+async function runAnalysis() {
   const email = window.phishGuardEmail;
-
   if (!email) {
-
-    results.textContent =
+    document.getElementById("analysis-results").textContent =
       "Email information has not finished loading.";
-
     return;
   }
 
+  const button = document.getElementById("run");
+  const output = document.getElementById("ai-rating");
+  button.disabled = true;
+  button.textContent = "Analyzing...";
+  output.hidden = false;
+  output.textContent = "Preparing email evidence for the AI rating…";
 
-  /* ================================
-     Run Local Analysis
-     ================================ */
+  try {
+    const checks = await analyzeEmail(email);
+    if (window.phishGuardEmail !== email) {
+      return;
+    }
+    output.textContent = "Getting the phishing rating from local AI…";
 
+    const bodyLimit = 12000;
+    const bodyTruncated = email.body.length > bodyLimit;
+    const response = await fetch("http://127.0.0.1:3001/api/rate-email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        subject: email.subject,
+        senderName: email.senderName,
+        senderEmail: email.senderEmail,
+        body: bodyTruncated
+          ? email.body.slice(0, 9000) + "\n[Middle of email omitted]\n" + email.body.slice(-3000)
+          : email.body,
+        bodyTruncated,
+        attachments: email.attachments.map(({ name, contentType, size, isInline, attachmentType }) =>
+          ({ name, contentType, size, isInline, attachmentType })),
+        ...checks
+      })
+    });
+    const rating = await response.json().catch(() => null);
+
+    if (window.phishGuardEmail !== email) {
+      return;
+    }
+    if (!response.ok || !Number.isInteger(rating?.score) ||
+        rating.score < 0 || rating.score > 100 || !Array.isArray(rating.reasons) ||
+        rating.reasons.length === 0) {
+      output.textContent = rating?.error || "The PhishGuard backend could not return an AI rating. Restart the backend and try again.";
+      return;
+    }
+
+    output.innerHTML = buildRiskScoreHTML(rating, bodyTruncated);
+  } catch {
+    if (window.phishGuardEmail === email) {
+      output.textContent = "Could not get an AI phishing rating. Check that the PhishGuard backend is running on port 3001.";
+    }
+  } finally {
+    if (window.phishGuardEmail === email) {
+      button.disabled = false;
+      button.textContent = "Analyze email";
+    }
+  }
+}
+
+async function analyzeEmail(email) {
+  const results = document.getElementById("analysis-results");
   const senderAnalysis =
     analyzeSender(email.senderEmail);
 
-  const linkResults =
-    analyzeAllLinks(email.links);
+  const { linkResults } = email;
+  const firstWebAddress = linkResults.find((link) => link.isWebAddress);
+  const url = firstWebAddress?.url;
 
 
-  // Short sender summary; technical findings can be expanded below.
   const senderFindingsHTML = senderAnalysis.findings.length === 0
     ? "<p>No basic sender warnings detected.</p>"
     : senderAnalysis.findings.map((finding) =>
@@ -1084,36 +810,27 @@ async function analyzeEmail() {
     ${senderFindingsHTML}
   `;
 
-  const linksHTML = buildLinkAnalysisHTML(linkResults);
+  const linksHTML =
+    buildLinkAnalysisHTML(linkResults);
+
 
   /* ================================
      Update Analysis Results
      ================================ */
 
-  // Ignore responses from old emails or old clicks on Analyze.
-  const thisAnalysis = ++analysisSequence;
-  const runButton = document.getElementById("run");
-  runButton.disabled = true;
-  runButton.textContent = "Analyzing...";
+  // this gets called whenever new analysis data is ready
+  function showResults(
+    virusTotalHTML,
+    vtData = null,
+    vtStatus = "unavailable"
+  ) {
 
-  function finishAnalysis() {
-    if (window.phishGuardEmail === email && thisAnalysis === analysisSequence) {
-      runButton.disabled = false;
-      runButton.textContent = "Analyze email";
-    }
-  }
-
-  function showResults(virusTotalHTML, vtData = null, vtStatus = "unavailable") {
-    if (window.phishGuardEmail !== email || thisAnalysis !== analysisSequence) {
+    // don't display results for an email we switched away from
+    if (window.phishGuardEmail !== email) {
       return;
     }
 
-    const risk = calculateRiskScore(senderAnalysis, linkResults, vtData);
-    const scoreHTML = buildRiskScoreHTML(risk, vtStatus);
-
-    // The AI panel lives in taskpane.html, so this section is purely rule-based.
     results.innerHTML = `
-      ${scoreHTML}
       <div class="checks-title">Technical details</div>
       <details class="check-group">
         <summary>Sender checks</summary>
@@ -1124,10 +841,17 @@ async function analyzeEmail() {
         <div class="check-content">${linksHTML}</div>
       </details>
       <details class="check-group">
-        <summary>VirusTotal (first link only)</summary>
+        <summary>VirusTotal (first web address)</summary>
         <div class="check-content">${virusTotalHTML}</div>
       </details>
     `;
+
+    return {
+      senderChecks: senderAnalysis,
+      links: linkResults.map((link, index) => ({ ...link, label: email.linkLabels[index] })),
+      virusTotal: { status: vtStatus, checkedUrl: url, report: vtData }
+    };
+
   }
 
 
@@ -1135,16 +859,13 @@ async function analyzeEmail() {
      No Links Found
      ================================ */
 
-  if (email.links.length === 0) {
+  if (!firstWebAddress) {
 
-    showResults(
-      "No links were found in this email.",
+    return showResults(
+      "No HTTP or HTTPS web addresses were found for VirusTotal.",
       null,
       "no-links"
     );
-    finishAnalysis();
-
-    return;
   }
 
 
@@ -1152,12 +873,10 @@ async function analyzeEmail() {
      Check First Link With VirusTotal
      ================================ */
 
-  // only the first link goes to VirusTotal for now
-  const url = email.links[0];
 
   // display a temporary score while VirusTotal loads
   showResults(
-    "Checking the first link with VirusTotal...",
+    "Checking the first web address with VirusTotal...",
     null,
     "pending"
   );
@@ -1166,7 +885,7 @@ async function analyzeEmail() {
   try {
 
     const response = await fetch(
-      "http://localhost:3001/api/check-url",
+      "http://127.0.0.1:3001/api/check-url",
       {
         method: "POST",
 
@@ -1203,9 +922,9 @@ async function analyzeEmail() {
 
     if (!data.found) {
 
-      showResults(`
+      return showResults(`
         No existing VirusTotal report was found
-        for the first link.
+        for the first web address.
 
         <br><br>
 
@@ -1214,8 +933,6 @@ async function analyzeEmail() {
 
         ${escapeHTML(url)}
       `, null, "unavailable");
-
-      return;
     }
 
 
@@ -1224,7 +941,7 @@ async function analyzeEmail() {
        ================================ */
 
     // recalculate the risk score using VirusTotal findings
-    showResults(`
+    return showResults(`
       <b>Malicious:</b>
       ${escapeHTML(data.malicious)}
       <br>
@@ -1248,12 +965,6 @@ async function analyzeEmail() {
       ${escapeHTML(url)}
     `, data, "checked");
 
-    console.log(
-      "VirusTotal result:",
-      data
-    );
-
-
   } catch (error) {
 
     // keep the local score if VirusTotal is unavailable
@@ -1262,14 +973,12 @@ async function analyzeEmail() {
       error
     );
 
-    showResults(
+    return showResults(
       "Could not contact the analysis server. Local checks are shown above.",
       null,
       "unavailable"
     );
 
-  } finally {
-    finishAnalysis();
   }
 
 }
